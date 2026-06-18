@@ -1,25 +1,23 @@
 {
   "name": "financial-dashboard-frontend",
-  "version": "1.0.0",
-  "description": "Interactive financial data dashboard",
+  "version": "2.0.0",
+  "description": "Quant-style financial research dashboard",
+  "private": true,
   "main": "src/index.tsx",
   "scripts": {
     "start": "webpack serve --mode development --open",
-    "build": "webpack --mode production"
+    "build": "webpack --mode production",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "axios": "^1.6.0",
-    "chart.js": "^4.4.0",
-    "react": "^19.2.7",
+    "chart.js": "^4.4.6",
+    "react": "^18.3.1",
     "react-chartjs-2": "^5.2.0",
-    "react-dom": "^19.2.7",
-    "react-select": "^5.8.0",
-    "recharts": "^3.8.1"
+    "react-dom": "^18.3.1"
   },
   "devDependencies": {
-    "@types/react": "^18.2.0",
-    "@types/react-dom": "^18.2.0",
-    "@types/react-select": "^5.0.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
     "css-loader": "^6.8.0",
     "html-webpack-plugin": "^5.5.0",
     "style-loader": "^3.3.0",

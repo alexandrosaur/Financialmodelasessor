@@ -1,200 +1,420 @@
-from fastapi import FastAPI, Depends, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.orm import Session
-import yfinance as yf
-import pandas as pd
-import requests
+"""Financial Dashboard API.
+
+A single FastAPI app that:
+  * Serves the built React frontend from ``/`` (production single-service mode).
+  * Exposes JSON endpoints under ``/api`` for stock data, multi-stock
+    comparison, metric exploration, and a safe formula evaluator.
+
+Environment variables:
+  * ``ALLOWED_ORIGINS`` - comma-separated CORS origins (dev defaults applied).
+  * ``FRONTEND_DIST``   - path to the built frontend (default ``frontend/dist``).
+"""
+from __future__ import annotations
+
+import os
 from datetime import datetime, timedelta
-import random
-import traceback
+from pathlib import Path
+from typing import Optional
 
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, field_validator
+from sqlalchemy.orm import Session
+
+from . import metrics_catalog, services
 from .database import engine, get_db
-from . import models
-from .services import StockService
+from .evaluator import FormulaError, evaluate_expression
+from . import models  # noqa: F401  (imported for Base metadata side-effect)
 
-# Create database tables
+# Create database tables.
 models.Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="Financial Dashboard API")
+app = FastAPI(title="Financial Dashboard API", version="2.0.0")
 
-# CORS middleware
+# --------------------------------------------------------------------------- #
+# CORS
+# --------------------------------------------------------------------------- #
+_DEFAULT_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+_allowed = os.environ.get("ALLOWED_ORIGINS")
+_origins = [o.strip() for o in _allowed.split(",") if o.strip()] if _allowed else _DEFAULT_ORIGINS
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-@app.get("/")
-def read_root():
-    return {"message": "Financial Dashboard API"}
 
+# --------------------------------------------------------------------------- #
+# Pydantic request models
+# --------------------------------------------------------------------------- #
+class CompareRequest(BaseModel):
+    symbols: list[str]
+    start: str
+    end: str
+
+    @field_validator("symbols")
+    @classmethod
+    def _non_empty(cls, v: list[str]) -> list[str]:
+        cleaned = [s.strip().upper() for s in v if s and s.strip()]
+        if not cleaned:
+            raise ValueError("At least one symbol is required")
+        return cleaned
+
+
+class FormulaRequest(BaseModel):
+    symbol: str
+    start: str
+    end: str
+    expression: list[dict]
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def _validate_date_range(start: str, end: str) -> tuple[str, str]:
+    """Coerce and sanity-check the date range. Returns (start, end) strings."""
+    try:
+        start_dt = datetime.fromisoformat(start)
+        end_dt = datetime.fromisoformat(end)
+    except ValueError as exc:
+        raise HTTPException(400, f"Invalid date format: {exc}") from exc
+
+    if start_dt >= end_dt:
+        raise HTTPException(400, "'start' must be before 'end'")
+
+    # Cap the range to avoid multi-decade fetches that time out on Render's
+    # free tier. 20 years is plenty for the stated use case (2010-2020+).
+    if (end_dt - start_dt).days > 365 * 25:
+        raise HTTPException(400, "Date range cannot exceed 25 years")
+
+    # yfinance 'end' is exclusive; bump by one day so the requested end date
+    # is actually included.
+    end_inclusive = (end_dt + timedelta(days=1)).date().isoformat()
+    return start_dt.date().isoformat(), end_inclusive
+
+
+# --------------------------------------------------------------------------- #
+# Health & metadata
+# --------------------------------------------------------------------------- #
+@app.get("/api")
+@app.get("/api/health")
+def health() -> dict:
+    return {"status": "ok", "service": "Financial Dashboard API", "version": "2.0.0"}
+
+
+@app.get("/api/metrics")
+def list_metrics() -> dict:
+    """Return the catalog of all available fields for the UI dropdowns."""
+    return {"metrics": metrics_catalog.as_dicts()}
+
+
+# --------------------------------------------------------------------------- #
+# Search
+# --------------------------------------------------------------------------- #
 @app.get("/api/search")
-def search_stocks(q: str):
-    """Search for stocks by symbol"""
-    symbol = q.upper().strip()
-    
-    try:
-        ticker = yf.Ticker(symbol)
-        info = ticker.info
-        
-        if info and 'symbol' in info:
-            return {
-                "symbol": info.get('symbol', symbol),
-                "name": info.get('longName', info.get('shortName', symbol)),
-                "exchange": info.get('exchange', 'Unknown'),
-                "currency": info.get('currency', 'USD'),
-                "regularMarketPrice": info.get('regularMarketPrice'),
-                "regularMarketChangePercent": info.get('regularMarketChangePercent')
-            }
-        else:
-            return {"symbol": symbol, "name": symbol, "exchange": "Unknown"}
-    except Exception as e:
-        print(f"Search error for {symbol}: {e}")
-        return {"symbol": symbol, "name": symbol, "exchange": "Unknown"}
+def search(q: str) -> dict:
+    """Look up basic info for a symbol (uses cached ticker.info)."""
+    if not q or not q.strip():
+        raise HTTPException(400, "Query 'q' is required")
+    info = services.fetch_info(q)
+    return {
+        "symbol": info.get("symbol", q.strip().upper()),
+        "name": info.get("longName") or info.get("shortName") or q.strip().upper(),
+        "exchange": info.get("exchange", "Unknown"),
+        "currency": info.get("currency", "USD"),
+        "type": info.get("quoteType", ""),
+    }
 
+
+# --------------------------------------------------------------------------- #
+# Single stock history
+# --------------------------------------------------------------------------- #
 @app.get("/api/stock/{symbol}")
-def get_stock_data(
+def get_stock(
     symbol: str,
-    period: str = "1mo",
-    db: Session = Depends(get_db)
-):
-    """Get stock data for a symbol"""
+    start: str = Query(..., description="ISO start date, e.g. 2010-01-01"),
+    end: str = Query(..., description="ISO end date, e.g. 2020-12-31"),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Daily OHLCV history for a symbol over [start, end]."""
+    start_s, end_s = _validate_date_range(start, end)
+
+    services.save_search(db, symbol)
+
     try:
-        print(f"🔍 Fetching data for {symbol} with period {period}")
-        
-        # Save search to history
-        try:
-            StockService.save_search(db, symbol)
-            print(f"✅ Saved search for {symbol}")
-        except Exception as e:
-            print(f"⚠️ Error saving search: {e}")
-        
-        # Map problematic periods
-        periods_to_try = [period]
-        if period == '1mo':
-            periods_to_try = ['1mo', '3mo', '5d']
-        
-        hist = None
-        used_period = period
-        
-        for p in periods_to_try:
-            try:
-                print(f"📊 Trying with period: {p}")
-                ticker = yf.Ticker(symbol.upper())
-                hist = ticker.history(period=p)
-                if not hist.empty:
-                    used_period = p
-                    print(f"✅ Success with period {p}: {len(hist)} rows")
-                    break
-            except Exception as e:
-                print(f"⚠️ Period {p} failed: {e}")
-                continue
-        
-        # If all periods failed, try with a session
-        if hist is None or hist.empty:
-            try:
-                session = requests.Session()
-                session.headers.update({
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-                })
-                ticker = yf.Ticker(symbol.upper(), session=session)
-                hist = ticker.history(period='5d')
-                used_period = '5d'
-                print(f"✅ Success with session and 5d: {len(hist)} rows")
-            except Exception as e:
-                print(f"⚠️ Session method failed: {e}")
-        
-        # If still empty, generate mock data
-        if hist is None or hist.empty:
-            print("⚠️ All methods failed, generating mock data")
-            mock_data = []
-            start_date = datetime.now() - timedelta(days=30)
-            price = 150.0
-            
-            for i in range(30):
-                date = start_date + timedelta(days=i)
-                change = random.uniform(-3, 3)
-                price = max(price + change, 50)
-                mock_data.append({
-                    "date": date.isoformat(),
-                    "open": round(price - random.uniform(0, 2), 2),
-                    "high": round(price + random.uniform(0, 3), 2),
-                    "low": round(price - random.uniform(0, 3), 2),
-                    "close": round(price, 2),
-                    "volume": random.randint(1000000, 10000000)
-                })
-            return {"symbol": symbol.upper(), "data": mock_data}
-        
-        # Convert to list of dicts
-        hist.reset_index(inplace=True)
-        data = []
-        for _, row in hist.iterrows():
-            date_col = 'Date' if 'Date' in hist.columns else hist.columns[0]
-            data.append({
-                "date": row[date_col].isoformat() if hasattr(row[date_col], 'isoformat') else str(row[date_col]),
-                "open": float(row['Open']),
-                "high": float(row['High']),
-                "low": float(row['Low']),
-                "close": float(row['Close']),
-                "volume": int(row['Volume'])
-            })
-        
-        print(f"✅ Returning {len(data)} data points for {symbol}")
-        return {"symbol": symbol.upper(), "data": data}
-        
-    except Exception as e:
-        print(f"❌ ERROR: {e}")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        hist = services.fetch_history(symbol, start_s, end_s)
+    except services.DataFetchError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+    if hist.empty:
+        return {"symbol": symbol.upper(), "start": start, "end": end, "data": []}
+
+    # Keep the lightweight OHLCV shape for the basic chart.
+    payload = []
+    for date, row in hist.iterrows():
+        payload.append({
+            "date": _iso_date(date),
+            "open": _num(row.get("Open")),
+            "high": _num(row.get("High")),
+            "low": _num(row.get("Low")),
+            "close": _num(row.get("Close")),
+            "adj_close": _num(row.get("Adj Close")),
+            "volume": _num(row.get("Volume")),
+        })
+    return {"symbol": symbol.upper(), "start": start, "end": end, "data": payload}
+
+
+@app.get("/api/stock/{symbol}/full")
+def get_stock_full(
+    symbol: str,
+    start: str = Query(...),
+    end: str = Query(...),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Full series: OHLCV + fundamentals + derived metrics for the Explore tab."""
+    start_s, end_s = _validate_date_range(start, end)
+    services.save_search(db, symbol)
+
+    try:
+        df = services.build_full_series(symbol, start_s, end_s)
+    except services.DataFetchError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+    if df.empty:
+        return {
+            "symbol": symbol.upper(),
+            "start": start,
+            "end": end,
+            "info": services.fetch_info(symbol),
+            "data": [],
+        }
+
+    records = services.df_to_records(df)
+    info = services.fetch_info(symbol)
+    return {
+        "symbol": symbol.upper(),
+        "start": start,
+        "end": end,
+        "info": {
+            "symbol": info.get("symbol"),
+            "name": info.get("longName") or info.get("shortName"),
+            "sector": info.get("sector"),
+            "industry": info.get("industry"),
+            "currency": info.get("currency"),
+        },
+        "data": records,
+    }
+
 
 @app.get("/api/stock/{symbol}/info")
-def get_stock_info(symbol: str):
-    """Get stock information"""
-    try:
-        ticker = yf.Ticker(symbol.upper())
-        info = ticker.info
-        
-        if not info or 'symbol' not in info:
-            raise HTTPException(status_code=404, detail=f"Symbol {symbol} not found")
-        
-        return info
-    except Exception as e:
-        print(f"Error fetching stock info for {symbol}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+def get_info(symbol: str) -> dict:
+    """Raw company info (cached)."""
+    info = services.fetch_info(symbol)
+    if not info or info == {"symbol": symbol.upper()}:
+        raise HTTPException(404, f"No info found for {symbol}")
+    return info
 
-@app.get("/api/search/history")
-def get_search_history(limit: int = 10, db: Session = Depends(get_db)):
-    """Get search history"""
+
+# --------------------------------------------------------------------------- #
+# Multi-stock comparison
+# --------------------------------------------------------------------------- #
+@app.post("/api/compare")
+def compare(req: CompareRequest) -> dict:
+    """Overlay multiple stocks: one fetch, per-symbol close series + info."""
+    start_s, end_s = _validate_date_range(req.start, req.end)
+    symbols = req.symbols
+
     try:
-        history = StockService.get_search_history(db, limit)
-        return [
-            {"symbol": h.symbol, "search_date": h.search_date.isoformat()}
-            for h in history
+        hist = services.fetch_history(symbols, start_s, end_s)
+    except services.DataFetchError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+    if hist.empty:
+        return {"start": req.start, "end": req.end, "series": {}}
+
+    series: dict[str, dict] = {}
+    for sym in symbols:
+        sub = _slice_symbol(hist, sym)
+        if sub is None or sub.empty:
+            series[sym] = {"data": [], "info": services.fetch_info(sym)}
+            continue
+        points = [
+            {"date": _iso_date(d), "close": _num(r.get("Close"))}
+            for d, r in sub.iterrows()
         ]
-    except Exception as e:
-        print(f"Error getting search history: {e}")
-        return []
+        series[sym] = {
+            "info": {
+                "symbol": sym,
+                "name": _info_name(sym),
+            },
+            "data": points,
+        }
+    return {"start": req.start, "end": req.end, "series": series}
 
-@app.get("/api/test")
-def test_endpoint():
-    """Test endpoint to verify yfinance works"""
+
+def _slice_symbol(hist: "object", symbol: str):
+    """Extract one symbol's frame from a possibly-multi-index history."""
+    # build_full_series returns a flat frame when only one symbol.
+    if "Symbol" not in getattr(hist, "columns", []):
+        return hist
+    return hist[hist["Symbol"] == symbol].drop(columns=["Symbol"])
+
+
+def _info_name(symbol: str) -> Optional[str]:
+    info = services.fetch_info(symbol)
+    return info.get("longName") or info.get("shortName") or symbol
+
+
+# --------------------------------------------------------------------------- #
+# Formula evaluation
+# --------------------------------------------------------------------------- #
+@app.post("/api/formula/evaluate")
+def evaluate_formula(req: FormulaRequest) -> dict:
+    """Evaluate a user-built formula over a stock's full series."""
+    start_s, end_s = _validate_date_range(req.start, req.end)
     try:
-        ticker = yf.Ticker("AAPL")
-        hist = ticker.history(period="5d")
+        df = services.build_full_series(req.symbol, start_s, end_s)
+    except services.DataFetchError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+    if df.empty:
+        raise HTTPException(
+            404, f"No data for {req.symbol} in [{req.start}, {req.end}]"
+        )
+
+    try:
+        result = evaluate_expression(req.expression, df)
+    except FormulaError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    points = [
+        {"date": _iso_date(d), "value": _num(v)}
+        for d, v in result.items()
+    ]
+    stats = _series_stats(result)
+    return {
+        "symbol": req.symbol.upper(),
+        "start": req.start,
+        "end": req.end,
+        "points": points,
+        "stats": stats,
+    }
+
+
+def _series_stats(series) -> dict:
+    """Summary statistics for the formula result."""
+    if series is None or len(series) == 0:
+        return {"count": 0}
+    arr = series.dropna()
+    if arr.empty:
+        return {"count": 0}
+    return {
+        "count": int(len(arr)),
+        "min": _num(arr.min()),
+        "max": _num(arr.max()),
+        "mean": _num(arr.mean()),
+        "latest": _num(arr.iloc[-1]),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Search history
+# --------------------------------------------------------------------------- #
+@app.get("/api/search/history")
+def search_history(limit: int = 10, db: Session = Depends(get_db)) -> list[dict]:
+    rows = services.get_search_history(db, limit)
+    return [{"symbol": r.symbol, "search_date": r.search_date.isoformat()} for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# Scalar helpers
+# --------------------------------------------------------------------------- #
+def _num(value):
+    """Coerce a numpy/pandas scalar to a JSON-friendly number (or None)."""
+    if value is None:
+        return None
+    try:
+        import math
+
+        if isinstance(value, float) and math.isnan(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    import math
+    if math.isnan(f) or math.isinf(f):
+        return None
+    return round(f, 6)
+
+
+def _iso_date(value) -> str:
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    try:
+        return pd_ts_to_date(value)
+    except Exception:  # noqa: BLE001
+        return str(value)
+
+
+def pd_ts_to_date(value) -> str:
+    import pandas as pd
+
+    return pd.Timestamp(value).date().isoformat()
+
+
+# --------------------------------------------------------------------------- #
+# Static frontend serving (production single-service mode)
+# --------------------------------------------------------------------------- #
+# Mounted LAST so /api routes take precedence. We don't mount a StaticFiles app
+# at "/" (that would shadow /api); instead a single catch-all route serves real
+# files from the dist dir and falls back to index.html for SPA routes.
+_frontend_dist = Path(os.environ.get("FRONTEND_DIST", "frontend/dist"))
+_frontend_ready = _frontend_dist.exists() and (_frontend_dist / "index.html").exists()
+
+# Some build configs emit hashed assets under dist/assets/. If that directory
+# exists, mount it directly for efficient static serving with correct headers.
+_assets_dir = _frontend_dist / "assets"
+if _frontend_ready and _assets_dir.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="assets")
+
+
+@app.get("/{full_path:path}")
+def spa_fallback(full_path: str):
+    """Serve a built asset if it exists, otherwise return index.html (SPA).
+
+    Skipped automatically when the frontend hasn't been built (see below).
+    """
+    if not _frontend_ready:
         return {
-            "status": "success",
-            "data_points": len(hist),
-            "sample": hist.head(2).to_dict() if len(hist) > 0 else "No data"
+            "message": "Financial Dashboard API. Frontend not built yet.",
+            "hint": "Run `npm run build` in frontend/, or set FRONTEND_DIST.",
         }
-    except Exception as e:
-        return {
-            "status": "error",
-            "error": str(e),
-            "type": type(e).__name__
-        }
+    # Guard against path traversal: only serve files inside the dist dir.
+    candidate = (_frontend_dist / full_path).resolve()
+    try:
+        candidate.relative_to(_frontend_dist.resolve())
+    except ValueError:
+        return FileResponse(str(_frontend_dist / "index.html"))
+    if full_path and candidate.is_file():
+        return FileResponse(str(candidate))
+    # Unknown path -> SPA entry point (client-side routing takes over).
+    return FileResponse(str(_frontend_dist / "index.html"))
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=False)
