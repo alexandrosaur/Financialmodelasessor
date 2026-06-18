@@ -1,0 +1,36 @@
+# Render Blueprint: single web service serving FastAPI + the built React app.
+#
+# Deploy: connect this repo to Render, choose "Blueprint", and Render will pick
+# up this file. One service is created that:
+#   1. Installs Python deps + builds the React frontend in the build phase.
+#   2. Runs uvicorn (serving both /api and the static frontend) in the start
+#      phase.
+#
+# Because Render's free/hobby filesystem is ephemeral, the SQLite DB (search
+# history only) resets on redeploy. That's fine — search history is cosmetic.
+services:
+  - type: web
+    name: financial-dashboard
+    runtime: python
+    plan: free
+    # Build: Python deps first, then the frontend bundle.
+    buildCommand: |
+      pip install -r backend/requirements.txt &&
+      cd frontend && npm install && npm run build
+    # Start: uvicorn serves the API and the built frontend (single service).
+    startCommand: uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.3
+      - key: FRONTEND_DIST
+        # Path is relative to the start command's working dir (repo root).
+        value: frontend/dist
+      - key: FINANCE_DB_PATH
+        # Persist under /data so Render's disk (if attached) can hold it.
+        value: /tmp/financial.db
+      - key: ALLOWED_ORIGINS
+        # Set to your Render URL after first deploy, or leave '*' for
+        # same-origin (frontend is served by the same app).
+        value: "*"
